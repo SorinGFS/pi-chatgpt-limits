@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { resolveChatgptCredentials } from "../src/auth.js";
+import { decodeUsage, requestUsage } from "../src/usage-client.ts";
 import {
 	USAGE_ENDPOINT,
 	extractChatgptAccountId,
@@ -164,12 +165,24 @@ test("real quota formatter uses time-only primary and dated secondary", () => {
 	assert.doesNotMatch(text, /Primary|Secondary/);
 });
 
-/** Verify that malformed provider data fails before it reaches the footer. */
-test("parseUsageResponse rejects an incomplete response", () => {
-	assert.throws(
-		() => parseUsageResponse({ rate_limit: { primary_window: { used_percent: 10, reset_at: 1 } } }),
-		/secondary_window/,
-	);
+/** Either window can be omitted or explicitly null in the Codex response. */
+test("single windows retain their actual remaining percentage and dated reset", () => {
+	const { primary_window, secondary_window } = samplePayload().rate_limit;
+	// Exercise both positions and both representations of an absent window.
+	for (const missing of [null, undefined]) {
+		const primary = parseUsageResponse({ rate_limit: { primary_window, secondary_window: missing } });
+		const secondary = parseUsageResponse({ rate_limit: { primary_window: missing, secondary_window } });
+		assert.equal(formatUsageSummary(primary, () => "time", () => "date"), "87.5% (date)");
+		assert.equal(formatUsageSummary(secondary, () => "time", () => "date"), "33% (date)");
+	}
+});
+
+/** Distinguish an empty response from an invalid supplied window. */
+test("absent or malformed usage data never invents an allowance", () => {
+	assert.throws(() => parseUsageResponse({ rate_limit: {} }), { label: "no windows" });
+	const payload = samplePayload();
+	payload.rate_limit.secondary_window.used_percent = "private";
+	assert.throws(() => parseUsageResponse(payload), { label: "secondary_window.used_percent" });
 });
 
 /** Verify that the request uses the official endpoint and the two required headers without logging either value. */
@@ -180,37 +193,32 @@ test("fetchUsage sends Codex OAuth credentials only as request headers", async (
 		accountId: "test-account-id",
 		fetchImpl: async (url, options) => {
 			request = { url, options };
-			return {
-				ok: true,
-				status: 200,
-				json: async () => samplePayload(),
-			};
+			return Response.json(samplePayload());
 		},
 	});
 
 	assert.equal(request.url, USAGE_ENDPOINT);
 	assert.equal(request.options.method, "GET");
-	assert.deepEqual(request.options.headers, {
-		Authorization: "Bearer test-access-token",
-		"ChatGPT-Account-Id": "test-account-id",
+	assert.equal(request.options.redirect, "manual");
+	assert.deepEqual(Object.fromEntries(request.options.headers), {
+		authorization: "Bearer test-access-token",
+		"chatgpt-account-id": "test-account-id",
 	});
 	assert.equal(result.primary.remainingPercent, 87.5);
 });
 
 /** Verify that HTTP failures become a bounded status error rather than leaking an endpoint response body. */
 test("fetchUsage reports a bounded HTTP failure", async () => {
+	const response = Response.json({ secret: "never-read" }, { status: 401 });
 	await assert.rejects(
 		fetchUsage({
 			accessToken: "test-access-token",
 			accountId: "test-account-id",
-			fetchImpl: async () => ({
-				ok: false,
-				status: 401,
-				json: async () => ({ secret: "never-read" }),
-			}),
+			fetchImpl: async () => response,
 		}),
 		{ message: "Usage request failed (401)", label: "HTTP 401" },
 	);
+	assert.equal(response.bodyUsed, false);
 });
 
 /** Reject invalid data without using the response text as a footer label. */
@@ -218,8 +226,49 @@ test("invalid usage responses expose only a bounded category", async () => {
 	await assert.rejects(fetchUsage({
 		accessToken: "test",
 		accountId: "test",
-		fetchImpl: async () => ({ ok: true, json: async () => ({ secret: "private" }) }),
-	}), { label: "response", message: "Invalid usage response" });
+		fetchImpl: async () => Response.json({ secret: "private" }),
+	}), { label: "rate_limit", message: "Usage response is missing rate_limit" });
+	await assert.rejects(fetchUsage({
+		accessToken: "test",
+		accountId: "test",
+		fetchImpl: async () => new Response("private, not JSON"),
+	}), { label: "JSON", message: "Invalid usage JSON" });
+});
+
+/** Validate the account quota independently of plan metadata and feature-specific limits. */
+test("wire schema distinguishes unavailable, zero, and malformed windows", () => {
+	const payload = samplePayload();
+	payload.plan_type = "pro";
+	payload.additional_rate_limits = [{ metered_feature: "other", rate_limit: samplePayload().rate_limit }];
+	payload.rate_limit.primary_window.used_percent = 100;
+	payload.rate_limit.secondary_window.used_percent = 0;
+	const result = decodeUsage(payload);
+	assert.equal(result.ok, true);
+	assert.equal(result.value.primary.remainingPercent, 0);
+	assert.equal(result.value.secondary.remainingPercent, 100);
+	assert.deepEqual(decodeUsage({ ...payload, rate_limit: null }), { ok: false, reason: "rate_limit" });
+
+	// Each invalid field must stop normalization at that field, without exposing its value.
+	for (const [field, value] of [
+		["used_percent", null], ["used_percent", -1], ["used_percent", 101], ["used_percent", NaN],
+		["reset_at", ""], ["reset_at", "private"], ["reset_at", Infinity],
+		["limit_window_seconds", -1], ["limit_window_seconds", "unknown"],
+	]) {
+		const invalid = samplePayload();
+		invalid.rate_limit.primary_window[field] = value;
+		assert.deepEqual(decodeUsage(invalid), { ok: false, reason: `primary_window.${field}` });
+	}
+});
+
+/** A local validation failure or cancellation must not start a transfer. */
+test("request setup, missing fetch and cancellation are not network failures", async () => {
+	let calls = 0;
+	const options = { accessToken: "test", accountId: "test", fetchImpl: async () => { calls++; } };
+	assert.deepEqual(await requestUsage({ ...options, signal: AbortSignal.abort() }), { ok: false, reason: "cancelled" });
+	assert.deepEqual(await requestUsage({ ...options, fetchImpl: null }), { ok: false, reason: "fetch unavailable" });
+	assert.deepEqual(await requestUsage({ ...options, accessToken: "" }), { ok: false, reason: "auth" });
+	assert.deepEqual(await requestUsage({ ...options, accountId: "bad\nheader" }), { ok: false, reason: "request" });
+	assert.equal(calls, 0);
 });
 
 /** Exercise login selection independently of the plan and model registry order. */

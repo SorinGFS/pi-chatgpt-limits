@@ -5,7 +5,8 @@
 import { FooterComponent } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { resolveChatgptCredentials } from "../src/auth.js";
-import { fetchUsage, formatUsageSummary, UsageError } from "../src/usage.js";
+// Import the typed pipeline directly so Pi's loader refreshes it with this entry point.
+import { readUsageSummary, usageFailureLabel } from "../src/usage-client.ts";
 import { renderNativeFooterWithQuota } from "../src/footer.js";
 
 const REFRESH_INTERVAL_MS = 60_000;
@@ -18,28 +19,24 @@ const UNAVAILABLE_TEXT = "Usage: unavailable";
  * @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi
  */
 export default function chatgptStatus(pi) {
-	let activeContext;
 	let footerText = LOADING_TEXT;
 	let refreshTimer;
 	let refreshAbort;
-	let refreshGeneration = 0;
 	let originalFooterRender;
 	let footerRenderWrapper;
 
-	/** Ask Pi's native UI to render again without leaving an extension status entry behind. */
-	function requestNativeFooterRender() {
-		activeContext?.ui.setStatus(STATUS_KEY, undefined);
-	}
-
-	/** Update the in-memory quota label and redraw the already-native footer. */
-	function setFooterText(nextText) {
+	/** Update the in-memory label, even if the TUI has already detached during a reload. */
+	function setFooterText(ctx, nextText) {
 		footerText = nextText;
-		requestNativeFooterRender();
+		try {
+			ctx.ui.setStatus(STATUS_KEY, undefined);
+		} catch {
+			// The next native render will pick up the label without a redraw request.
+		}
 	}
 
 	/** Stop the current polling lifecycle before a session replacement or extension teardown. */
 	function stopRefreshing() {
-		refreshGeneration += 1;
 		if (refreshTimer !== undefined) {
 			clearInterval(refreshTimer);
 			refreshTimer = undefined;
@@ -48,52 +45,33 @@ export default function chatgptStatus(pi) {
 		refreshAbort = undefined;
 	}
 
-	/** Resolve the OAuth token through Pi, derive its account ID locally, and update the footer safely. */
+	/** Publish only the latest result, even if an earlier login or response ignores cancellation. */
 	async function refreshUsage(ctx) {
-		const generation = ++refreshGeneration;
 		refreshAbort?.abort();
 		const controller = new AbortController();
 		refreshAbort = controller;
 
-		let stage = "auth";
+		let text;
 		try {
-			const credentials = await resolveChatgptCredentials(ctx);
-			if (generation !== refreshGeneration || controller.signal.aborted) return;
-			if (!credentials) {
-				setFooterText(`${UNAVAILABLE_TEXT} (auth)`);
-				return;
-			}
-
-			// Only the current refresh may publish usage or a safe failure category.
-			stage = "network";
-			const usage = await fetchUsage({ ...credentials, signal: controller.signal });
-			stage = "response";
-
-			if (generation === refreshGeneration && !controller.signal.aborted) {
-				setFooterText(formatUsageSummary(usage));
-			}
-		} catch (error) {
-			if (generation === refreshGeneration && !controller.signal.aborted) {
-				setFooterText(`${UNAVAILABLE_TEXT} (${error instanceof UsageError ? error.label : stage})`);
-			}
-		} finally {
-			if (refreshAbort === controller) {
-				refreshAbort = undefined;
-			}
+			const result = await readUsageSummary(() => resolveChatgptCredentials(ctx), controller.signal);
+			text = result.ok ? result.value : `${UNAVAILABLE_TEXT} (${usageFailureLabel(result)})`;
+		} catch {
+			// Unexpected implementation failures are not evidence of a network outage.
+			text = `${UNAVAILABLE_TEXT} (internal)`;
 		}
+		if (refreshAbort !== controller) return;
+		refreshAbort = undefined;
+		setFooterText(ctx, text);
 	}
 
 	/** Start one immediate refresh and then keep the displayed quota current at a modest cadence. */
 	function startRefreshing(ctx) {
 		stopRefreshing();
-		activeContext = ctx;
-		setFooterText(LOADING_TEXT);
+		setFooterText(ctx, LOADING_TEXT);
 		void refreshUsage(ctx);
 
 		// Abort-and-replace prevents overlapping slow requests from applying stale results.
-		refreshTimer = setInterval(() => {
-			void refreshUsage(ctx);
-		}, REFRESH_INTERVAL_MS);
+		refreshTimer = setInterval(refreshUsage, REFRESH_INTERVAL_MS, ctx);
 	}
 
 	/** Decorate the native footer once, retaining every native line and all native session state. */
@@ -145,7 +123,6 @@ export default function chatgptStatus(pi) {
 	function handleSessionShutdown() {
 		stopRefreshing();
 		restoreNativeFooter();
-		activeContext = undefined;
 	}
 
 	pi.on("session_start", handleSessionStart);
