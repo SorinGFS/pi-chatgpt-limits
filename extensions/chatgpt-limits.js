@@ -4,27 +4,14 @@
 
 import { FooterComponent } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import {
-	CODEX_PROVIDER_ID,
-	extractChatgptAccountId,
-	fetchUsage,
-	formatUsageSummary,
-} from "../src/usage.js";
+import { resolveChatgptCredentials } from "../src/auth.js";
+import { fetchUsage, formatUsageSummary, UsageError } from "../src/usage.js";
 import { renderNativeFooterWithQuota } from "../src/footer.js";
 
 const REFRESH_INTERVAL_MS = 60_000;
 const STATUS_KEY = "pi-chatgpt-status";
 const LOADING_TEXT = "Usage: loading…";
 const UNAVAILABLE_TEXT = "Usage: unavailable";
-
-/** Select the active Codex model or another registered Codex model used only for credential resolution. */
-function findCodexModel(ctx) {
-	if (ctx.model?.provider === CODEX_PROVIDER_ID) {
-		return ctx.model;
-	}
-
-	return ctx.modelRegistry.getAll().find((model) => model.provider === CODEX_PROVIDER_ID);
-}
 
 /**
  * Register lifecycle handlers that replace only Pi's native footer cost token.
@@ -68,40 +55,26 @@ export default function chatgptStatus(pi) {
 		const controller = new AbortController();
 		refreshAbort = controller;
 
+		let stage = "auth";
 		try {
-			const model = findCodexModel(ctx);
-			if (!model) {
-				setFooterText(UNAVAILABLE_TEXT);
+			const credentials = await resolveChatgptCredentials(ctx);
+			if (generation !== refreshGeneration || controller.signal.aborted) return;
+			if (!credentials) {
+				setFooterText(`${UNAVAILABLE_TEXT} (auth)`);
 				return;
 			}
 
-			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-			if (generation !== refreshGeneration || controller.signal.aborted) {
-				return;
-			}
-			if (!auth.ok || !auth.apiKey) {
-				setFooterText(UNAVAILABLE_TEXT);
-				return;
-			}
-
-			const accountId = extractChatgptAccountId(auth.apiKey);
-			if (!accountId) {
-				setFooterText(UNAVAILABLE_TEXT);
-				return;
-			}
-
-			const usage = await fetchUsage({
-				accessToken: auth.apiKey,
-				accountId,
-				signal: controller.signal,
-			});
+			// Only the current refresh may publish usage or a safe failure category.
+			stage = "network";
+			const usage = await fetchUsage({ ...credentials, signal: controller.signal });
+			stage = "response";
 
 			if (generation === refreshGeneration && !controller.signal.aborted) {
 				setFooterText(formatUsageSummary(usage));
 			}
-		} catch {
+		} catch (error) {
 			if (generation === refreshGeneration && !controller.signal.aborted) {
-				setFooterText(UNAVAILABLE_TEXT);
+				setFooterText(`${UNAVAILABLE_TEXT} (${error instanceof UsageError ? error.label : stage})`);
 			}
 		} finally {
 			if (refreshAbort === controller) {

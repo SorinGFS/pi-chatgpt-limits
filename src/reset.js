@@ -1,34 +1,7 @@
 /** Implements reset credit selection and confirmed, single-shot redemption. */
 
-export const CODEX_PROVIDER_ID = "openai-codex";
+export { CODEX_PROVIDER_ID, extractChatgptAccountId } from "./auth.js";
 export const RESET_ENDPOINT = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
-const CHATGPT_AUTH_CLAIM = "https://api.openai.com/auth";
-
-/** Accept only ordinary record-like values when decoding the account claim. */
-function asRecord(value) {
-	return typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined;
-}
-
-/** Decode the account ID carried by a Codex OAuth access token without retaining the token. */
-export function extractChatgptAccountId(accessToken) {
-	if (typeof accessToken !== "string") {
-		return undefined;
-	}
-
-	const encodedPayload = accessToken.split(".")[1];
-	if (!encodedPayload) {
-		return undefined;
-	}
-
-	try {
-		const payload = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
-		const auth = asRecord(payload)?.[CHATGPT_AUTH_CLAIM];
-		const accountId = asRecord(auth)?.chatgpt_account_id;
-		return typeof accountId === "string" && accountId.trim() ? accountId : undefined;
-	} catch {
-		return undefined;
-	}
-}
 
 /** Order available, unexpired grants consistently for selection and counting. */
 function eligibleResetCredits(payload, now = Date.now()) {

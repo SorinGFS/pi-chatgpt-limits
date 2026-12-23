@@ -19,7 +19,7 @@ fragment with:
 
 The extension obtains a refreshed OAuth access token through Pi's public
 `ctx.modelRegistry.getApiKeyAndHeaders()` API. It derives the account ID in memory
-from the token's Codex claim, sends it only in the request headers, and never logs,
+from the token's ChatGPT claim, sends it only in the request headers, and never logs,
 stores, or reads `auth.json`.
 
 ## Install
@@ -49,6 +49,8 @@ scope and trust prompt. No user-wide Pi configuration is modified by this projec
 
 - Decorates `FooterComponent.prototype.render` for a TUI session and restores it on
   session shutdown without replacing Pi's footer component.
+- Usage and reset prefer the selected `openai` or `openai-codex` ChatGPT OAuth login.
+  Otherwise they try Codex first, then OpenAI. An API key alone is not a subscription.
 - Refreshes on session start, model changes, and every 60 seconds.
 - Uses `GET /backend-api/wham/usage` with `Authorization: Bearer …` and
   `ChatGPT-Account-Id`.
@@ -62,8 +64,8 @@ scope and trust prompt. No user-wide Pi configuration is modified by this projec
   occurs. An uncertain outcome must be checked in refreshed usage before trying again.
   The `chatgpt-limits` extension polls independently every 60 seconds; allow up to one polling
   interval for a successful reset to appear in the footer.
-- Shows `Usage: unavailable` for missing Codex auth, malformed responses, or request
-  failures; it does not display error bodies or credentials.
+- Shows `Usage: unavailable` with a reason: `auth` (login or account ID), `network`,
+  an HTTP status, or `response` (unexpected usage data). No response body or credential is displayed.
 
 ## Tests
 

@@ -37,9 +37,16 @@ test("registered command uses its context and cancels on model or session lifecy
 		handlers.get("session_start")();
 		const handler = commands.get("codex-reset").handler;
 		await handler("", ctx);
+		// A second login must use the same endpoint but resolve the selected provider.
+		ctx.model = { provider: "openai", id: "model" };
+		ctx.modelRegistry.getApiKeyAndHeaders = async model => {
+			assert.equal(model.provider, "openai");
+			return { ok: true, apiKey: `a.${payload}.b` };
+		};
 		await handler("", ctx);
 		const posts = requests.filter((request) => request.options.method === "POST");
 		assert.equal(posts.length, 2);
+		assert.equal(posts[0].url, posts[1].url);
 		const ids = posts.map((request) => JSON.parse(request.options.body));
 		assert.equal(ids[0].credit_id, "credit");
 		assert.notEqual(ids[0].redeem_request_id, ids[1].redeem_request_id);

@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { resolveChatgptCredentials } from "../src/auth.js";
 import {
 	USAGE_ENDPOINT,
 	extractChatgptAccountId,
@@ -208,8 +209,51 @@ test("fetchUsage reports a bounded HTTP failure", async () => {
 				json: async () => ({ secret: "never-read" }),
 			}),
 		}),
-		/Usage request failed \(401\)/,
+		{ message: "Usage request failed (401)", label: "HTTP 401" },
 	);
+});
+
+/** Reject invalid data without using the response text as a footer label. */
+test("invalid usage responses expose only a bounded category", async () => {
+	await assert.rejects(fetchUsage({
+		accessToken: "test",
+		accountId: "test",
+		fetchImpl: async () => ({ ok: true, json: async () => ({ secret: "private" }) }),
+	}), { label: "response", message: "Invalid usage response" });
+});
+
+/** Exercise login selection independently of the plan and model registry order. */
+test("usage resolves the selected subscription and never silently switches on auth failure", async () => {
+	const models = [{ provider: "openai" }, { provider: "openai-codex" }];
+	const oauth = new Set(models);
+	const modelRegistry = {
+		getAll: () => models,
+		isUsingOAuth: model => oauth.has(model),
+		// Distinct claims make a wrong-account lookup observable.
+		async getApiKeyAndHeaders(model) {
+			const payload = Buffer.from(JSON.stringify({
+				"https://api.openai.com/auth": { chatgpt_account_id: model.provider },
+			})).toString("base64url");
+			return { ok: true, apiKey: `a.${payload}.b` };
+		},
+	};
+	// Both subscriptions exist: the selected provider must win.
+	for (const model of models) {
+		const credentials = await resolveChatgptCredentials({ model, modelRegistry });
+		assert.equal(credentials.accountId, model.provider);
+	}
+	const ctx = { model: models[1], modelRegistry };
+	oauth.delete(models[1]);
+	assert.equal((await resolveChatgptCredentials(ctx)).accountId, "openai");
+	oauth.clear();
+	assert.equal(await resolveChatgptCredentials(ctx), undefined);
+	oauth.add(models[0]);
+	oauth.add(models[1]);
+	modelRegistry.getApiKeyAndHeaders = async model => {
+		assert.equal(model, ctx.model);
+		return { ok: false };
+	};
+	assert.equal(await resolveChatgptCredentials(ctx), undefined);
 });
 
 /** Verify that account extraction follows Pi's Codex JWT claim without retaining a credential file. */

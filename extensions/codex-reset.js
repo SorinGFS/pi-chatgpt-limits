@@ -1,7 +1,8 @@
 /** Registers the reset command independently of the footer and its polling lifecycle. */
 
 import { randomUUID } from "node:crypto";
-import { CODEX_PROVIDER_ID, createResetCommand, extractChatgptAccountId } from "../src/reset.js";
+import { resolveChatgptCredentials } from "../src/auth.js";
+import { createResetCommand } from "../src/reset.js";
 
 /** Register a command whose confirmation is invalidated by session or model changes. */
 export default function codexReset(pi) {
@@ -18,14 +19,9 @@ export default function codexReset(pi) {
 			const capturedGeneration = generation;
 			const selectedModel = ctx.model;
 			const sessionId = ctx.sessionManager.getSessionId();
-			const model = selectedModel?.provider === CODEX_PROVIDER_ID
-				? selectedModel
-				: ctx.modelRegistry.getAll().find((item) => item.provider === CODEX_PROVIDER_ID);
-			if (!model) return undefined;
-			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-			const accountId = auth.ok && extractChatgptAccountId(auth.apiKey);
-			if (!accountId) return undefined;
-			return { accessToken: auth.apiKey, accountId, generation: capturedGeneration, selectedModel, sessionId };
+			const credentials = await resolveChatgptCredentials(ctx);
+			if (!credentials) return undefined;
+			return { ...credentials, generation: capturedGeneration, selectedModel, sessionId };
 		},
 		/** Reject stale command contexts even if a model or session later changes back. */
 		isCurrent(ctx, credentials) {

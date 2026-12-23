@@ -2,9 +2,8 @@
  * Validates and formats the ChatGPT Codex usage response without persisting credentials.
  */
 
-export const CODEX_PROVIDER_ID = "openai-codex";
+export { CODEX_PROVIDER_ID, extractChatgptAccountId } from "./auth.js";
 export const USAGE_ENDPOINT = "https://chatgpt.com/backend-api/wham/usage";
-const CHATGPT_AUTH_CLAIM = "https://api.openai.com/auth";
 
 /** Return an object value only when it is safe to inspect its named fields. */
 function asRecord(value) {
@@ -58,27 +57,6 @@ export function parseUsageResponse(value) {
 		primary: parseWindow(rateLimit.primary_window, "primary_window"),
 		secondary: parseWindow(rateLimit.secondary_window, "secondary_window"),
 	};
-}
-
-/** Decode the account ID carried by a Codex OAuth access token without retaining the token. */
-export function extractChatgptAccountId(accessToken) {
-	if (typeof accessToken !== "string") {
-		return undefined;
-	}
-
-	const encodedPayload = accessToken.split(".")[1];
-	if (!encodedPayload) {
-		return undefined;
-	}
-
-	try {
-		const payload = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
-		const auth = asRecord(payload)?.[CHATGPT_AUTH_CLAIM];
-		const accountId = asRecord(auth)?.chatgpt_account_id;
-		return typeof accountId === "string" && accountId.trim() ? accountId : undefined;
-	} catch {
-		return undefined;
-	}
 }
 
 /** Convert a reset value expressed as an ISO timestamp, Unix seconds, or Unix milliseconds into a date. */
@@ -144,7 +122,16 @@ export function formatUsageSummary(
 	].join(" / ");
 }
 
-/** Fetch and validate usage with the OAuth credentials Pi has already resolved for the Codex provider. */
+/** Give the footer a bounded failure category without displaying raw exception text. */
+export class UsageError extends Error {
+	/** Keep response details out of the public label. */
+	constructor(message, label, options) {
+		super(message, options);
+		this.label = label;
+	}
+}
+
+/** Fetch usage for the resolved ChatGPT subscription. */
 export async function fetchUsage({ fetchImpl = globalThis.fetch, accessToken, accountId, signal }) {
 	if (typeof fetchImpl !== "function") {
 		throw new Error("Fetch is unavailable");
@@ -166,16 +153,13 @@ export async function fetchUsage({ fetchImpl = globalThis.fetch, accessToken, ac
 	});
 
 	if (!response.ok) {
-		throw new Error(`Usage request failed (${response.status})`);
+		throw new UsageError(`Usage request failed (${response.status})`, `HTTP ${response.status}`);
 	}
 
 	try {
 		return parseUsageResponse(await response.json());
 	} catch (error) {
-		if (error instanceof Error && error.message.startsWith("Usage response")) {
-			throw error;
-		}
-		throw new Error("Usage response was not valid JSON");
+		throw new UsageError("Invalid usage response", "response", { cause: error });
 	}
 }
 
